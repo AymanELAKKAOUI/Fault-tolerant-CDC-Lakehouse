@@ -1,0 +1,497 @@
+# CSC5355 project: CDC from PostgreSQL to an Iceberg lakehouse.
+# Start the layers in order, adding one profile at a time (README, steps 1-7):
+#   lake -> source -> stream -> query -> orch
+name: csc5355
+
+x-pg-node: &pg-node
+  image: ${POSTGRES_IMAGE:-postgres:17}
+  profiles: [source]
+  entrypoint: ["bash", "/usr/local/bin/pg-node-entrypoint.sh"]
+  command: ["postgres", "-c", "config_file=/etc/postgresql/postgresql.conf", "-c", "hba_file=/etc/postgresql/pg_hba.conf"]
+  environment: &pg-env
+    POSTGRES_USER: postgres
+    POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+    POSTGRES_DB: shop
+    REPLICATOR_PASSWORD: ${REPLICATOR_PASSWORD:?set REPLICATOR_PASSWORD in .env}
+    DEBEZIUM_PASSWORD: ${DEBEZIUM_PASSWORD:?set DEBEZIUM_PASSWORD in .env}
+    PG_NODES: pg1,pg2,pg3
+  healthcheck:
+    test: ["CMD-SHELL", "pg_isready -U postgres -d shop"]
+    interval: 5s
+    timeout: 5s
+    retries: 30
+    start_period: 20s
+  mem_limit: 256m
+  restart: unless-stopped
+
+x-kafka-node: &kafka-node
+  image: ${KAFKA_IMAGE:-apache/kafka:4.1.0}
+  profiles: [stream]
+  mem_limit: 768m
+  restart: unless-stopped
+  healthcheck:
+    test: ["CMD-SHELL", "nc -z localhost 29092 || bash -c '</dev/tcp/localhost/29092'"]
+    interval: 10s
+    timeout: 5s
+    retries: 30
+    start_period: 20s
+
+x-kafka-env: &kafka-env
+  KAFKA_PROCESS_ROLES: broker,controller
+  CLUSTER_ID: 5L6g3nShT-eMCtK--X86sw
+  KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka1:9093,2@kafka2:9093,3@kafka3:9093
+  KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+  KAFKA_INTER_BROKER_LISTENER_NAME: INTERNAL
+  KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,INTERNAL:PLAINTEXT,EXTERNAL:PLAINTEXT
+  KAFKA_LOG_DIRS: /var/lib/kafka/data
+  KAFKA_HEAP_OPTS: -Xms512m -Xmx512m
+  # durability: every topic on 3 brokers, a write needs 2 in-sync copies (acks=all)
+  KAFKA_DEFAULT_REPLICATION_FACTOR: 3
+  KAFKA_MIN_INSYNC_REPLICAS: 2
+  KAFKA_NUM_PARTITIONS: 3
+  KAFKA_UNCLEAN_LEADER_ELECTION_ENABLE: "false"
+  KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false"
+  KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 3
+  KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 3
+  KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 2
+  KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+
+x-connect-node: &connect-node
+  build:
+    context: ./connect
+    args:
+      CONNECT_BASE_IMAGE: ${CONNECT_BASE_IMAGE:-quay.io/debezium/connect:3.5}
+  image: csc5355/connect:local
+  profiles: [stream]
+  depends_on:
+    kafka-init:
+      condition: service_completed_successfully
+  mem_limit: 1g
+  restart: unless-stopped
+  healthcheck:
+    test: ["CMD-SHELL", "curl -fs http://localhost:8083/ > /dev/null || exit 1"]
+    interval: 10s
+    timeout: 5s
+    retries: 30
+    start_period: 30s
+
+x-connect-env: &connect-env
+  BOOTSTRAP_SERVERS: kafka1:29092,kafka2:29092,kafka3:29092
+  GROUP_ID: lakehouse-connect
+  CONFIG_STORAGE_TOPIC: connect-configs
+  OFFSET_STORAGE_TOPIC: connect-offsets
+  STATUS_STORAGE_TOPIC: connect-status
+  HEAP_OPTS: -Xms512m -Xmx768m
+  # CONNECT_* variables become worker properties: drop the prefix, lowercase, "_" -> "."
+  CONNECT_CONFIG_STORAGE_REPLICATION_FACTOR: 3
+  CONNECT_OFFSET_STORAGE_REPLICATION_FACTOR: 3
+  CONNECT_STATUS_STORAGE_REPLICATION_FACTOR: 3
+  CONNECT_CONNECTOR_CLIENT_CONFIG_OVERRIDE_POLICY: All
+  CONNECT_CONFIG_PROVIDERS: env
+  CONNECT_CONFIG_PROVIDERS_ENV_CLASS: org.apache.kafka.common.config.provider.EnvVarConfigProvider
+  # read by the connector configs through ${env:...}
+  DEBEZIUM_PASSWORD: ${DEBEZIUM_PASSWORD}
+  MINIO_ROOT_USER: ${MINIO_ROOT_USER}
+  MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD}
+  ICEBERG_COMMIT_INTERVAL_MS: ${ICEBERG_COMMIT_INTERVAL_MS:-60000}
+
+x-minio-node: &minio-node
+  image: ${MINIO_IMAGE:-cgr.dev/chainguard/minio:latest}
+  profiles: [lake]
+  user: "0:0"
+  command: ["server", "--console-address", ":9001", "http://minio{1...3}/data{1...2}"]
+  environment:
+    MINIO_ROOT_USER: ${MINIO_ROOT_USER:?set MINIO_ROOT_USER in .env}
+    MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:?set MINIO_ROOT_PASSWORD in .env}
+    MINIO_KMS_SECRET_KEY: ${MINIO_KMS_SECRET_KEY:?generate MINIO_KMS_SECRET_KEY in .env (see the comment there)}
+  mem_limit: 256m
+  restart: unless-stopped
+
+x-mc-job: &mc-job
+  image: ${MC_IMAGE:-cgr.dev/chainguard/minio-client:latest}
+  profiles: [lake]
+  entrypoint: ["mc"]
+  environment:
+    MC_HOST_local: http://${MINIO_ROOT_USER}:${MINIO_ROOT_PASSWORD}@minio-lb:9000
+  restart: "no"
+
+x-trino-node: &trino-node
+  image: ${TRINO_IMAGE:-trinodb/trino:476}
+  profiles: [query]
+  environment:
+    MINIO_ROOT_USER: ${MINIO_ROOT_USER}
+    MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD}
+  mem_limit: 1280m
+  restart: unless-stopped
+  healthcheck:
+    test: ["CMD-SHELL", "curl -fsI http://localhost:8080/v1/status > /dev/null || exit 1"]
+    interval: 10s
+    timeout: 5s
+    retries: 30
+    start_period: 30s
+
+x-airflow: &airflow
+  build:
+    context: ./airflow
+    args:
+      AIRFLOW_BASE_IMAGE: ${AIRFLOW_BASE_IMAGE:-apache/airflow:3.4.0}
+  image: csc5355/airflow:local
+  profiles: [orch]
+  user: "50000:0"
+  environment: &airflow-env
+    AIRFLOW__CORE__EXECUTOR: LocalExecutor
+    AIRFLOW__CORE__PARALLELISM: 3
+    AIRFLOW__CORE__AUTH_MANAGER: airflow.providers.fab.auth_manager.fab_auth_manager.FabAuthManager
+    AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg://postgres:${META_DB_PASSWORD}@meta-db:5432/airflow
+    AIRFLOW__CORE__FERNET_KEY: ${AIRFLOW_FERNET_KEY}
+    AIRFLOW__CORE__DAGS_ARE_PAUSED_AT_CREATION: "false"
+    AIRFLOW__CORE__LOAD_EXAMPLES: "false"
+    AIRFLOW__CORE__EXECUTION_API_SERVER_URL: http://airflow-apiserver:8080/execution/
+    AIRFLOW__API_AUTH__JWT_SECRET: ${AIRFLOW_JWT_SECRET}
+    AIRFLOW__API_AUTH__JWT_ISSUER: airflow
+    AIRFLOW__SCHEDULER__ENABLE_HEALTH_CHECK: "true"
+    # used by the DAGs
+    TRINO_HOST: trino-coordinator
+    TRINO_PORT: "8080"
+    CONNECT_URLS: http://connect1:8083,http://connect2:8083
+    ICEBERG_COMMIT_INTERVAL_MS: ${ICEBERG_COMMIT_INTERVAL_MS:-60000}
+  volumes:
+    - ./airflow/dags:/opt/airflow/dags
+    - ./dbt:/opt/airflow/dbt
+    - ./tests/unit:/opt/airflow/tests
+    - airflow-logs:/opt/airflow/logs
+  restart: unless-stopped
+
+services:
+  # =====================================================================  lake
+  minio1:
+    <<: *minio-node
+    hostname: minio1
+    ports: ["9011:9000"]
+    volumes: [minio1-data1:/data1, minio1-data2:/data2]
+  minio2:
+    <<: *minio-node
+    hostname: minio2
+    ports: ["9012:9000"]
+    volumes: [minio2-data1:/data1, minio2-data2:/data2]
+  minio3:
+    <<: *minio-node
+    hostname: minio3
+    ports: ["9013:9000"]
+    volumes: [minio3-data1:/data1, minio3-data2:/data2]
+
+  minio-lb:
+    image: ${NGINX_IMAGE:-nginx:1.28-alpine}
+    profiles: [lake]
+    volumes:
+      - ./minio/nginx.conf:/etc/nginx/nginx.conf:ro
+    ports: ["9000:9000"]
+    depends_on: [minio1, minio2, minio3]
+    healthcheck:
+      # /minio/health/cluster answers 200 only while the cluster has write quorum
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:9000/minio/health/cluster || exit 1"]
+      interval: 5s
+      timeout: 5s
+      retries: 60
+      start_period: 10s
+    mem_limit: 64m
+    restart: unless-stopped
+
+  minio-bucket:
+    <<: *mc-job
+    command: ["mb", "--ignore-existing", "local/lakehouse"]
+    depends_on:
+      minio-lb: {condition: service_healthy}
+  minio-versioning:
+    <<: *mc-job
+    command: ["version", "enable", "local/lakehouse"]
+    depends_on:
+      minio-bucket: {condition: service_completed_successfully}
+  minio-encryption:
+    <<: *mc-job
+    command: ["encrypt", "set", "sse-s3", "local/lakehouse"]
+    depends_on:
+      minio-versioning: {condition: service_completed_successfully}
+
+  meta-db:
+    image: ${POSTGRES_IMAGE:-postgres:17}
+    profiles: [lake]
+    environment:
+      POSTGRES_PASSWORD: ${META_DB_PASSWORD:?set META_DB_PASSWORD in .env}
+    volumes:
+      - meta-db-data:/var/lib/postgresql/data
+      - ./catalog/meta-db-init.sql:/docker-entrypoint-initdb.d/01-databases.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+    mem_limit: 256m
+    restart: unless-stopped
+
+  lakekeeper-migrate:
+    image: ${LAKEKEEPER_IMAGE:-quay.io/lakekeeper/catalog:latest}
+    profiles: [lake]
+    command: ["migrate"]
+    environment: &lakekeeper-env
+      LAKEKEEPER__PG_ENCRYPTION_KEY: ${LAKEKEEPER_ENCRYPTION_KEY:?set LAKEKEEPER_ENCRYPTION_KEY in .env}
+      LAKEKEEPER__PG_DATABASE_URL_READ: postgresql://postgres:${META_DB_PASSWORD}@meta-db:5432/lakekeeper
+      LAKEKEEPER__PG_DATABASE_URL_WRITE: postgresql://postgres:${META_DB_PASSWORD}@meta-db:5432/lakekeeper
+      RUST_LOG: info
+    depends_on:
+      meta-db: {condition: service_healthy}
+    restart: "no"
+
+  lakekeeper:
+    image: ${LAKEKEEPER_IMAGE:-quay.io/lakekeeper/catalog:latest}
+    profiles: [lake]
+    command: ["serve"]
+    environment: *lakekeeper-env
+    ports: ["8181:8181"]
+    depends_on:
+      lakekeeper-migrate: {condition: service_completed_successfully}
+      minio-lb: {condition: service_healthy}
+    healthcheck:
+      test: ["CMD", "/home/nonroot/lakekeeper", "healthcheck"]
+      interval: 5s
+      timeout: 10s
+      retries: 30
+      start_period: 5s
+    mem_limit: 128m
+    restart: unless-stopped
+
+  catalog-bootstrap:
+    image: curlimages/curl:8.11.1
+    profiles: [lake]
+    entrypoint: ["/bin/sh", "/bootstrap.sh"]
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD}
+    volumes:
+      - ./catalog/bootstrap.sh:/bootstrap.sh:ro
+    depends_on:
+      lakekeeper: {condition: service_healthy}
+      minio-encryption: {condition: service_completed_successfully}
+    restart: "no"
+
+  # =====================================================================  source
+  pg1:
+    <<: *pg-node
+    hostname: pg1
+    environment:
+      <<: *pg-env
+      NODE_NAME: pg1
+      PG_BOOTSTRAP: "true"   # the only node allowed to initialise a new cluster
+    ports: ["15432:5432"]
+    volumes:
+      - pg1-data:/var/lib/postgresql/data
+      - ./postgres/postgresql.conf:/etc/postgresql/postgresql.conf:ro
+      - ./postgres/pg_hba.conf:/etc/postgresql/pg_hba.conf:ro
+      - ./postgres/pg-node-entrypoint.sh:/usr/local/bin/pg-node-entrypoint.sh:ro
+      - ./postgres/init:/docker-entrypoint-initdb.d:ro
+  pg2:
+    <<: *pg-node
+    hostname: pg2
+    environment:
+      <<: *pg-env
+      NODE_NAME: pg2
+    ports: ["15433:5432"]
+    volumes:
+      - pg2-data:/var/lib/postgresql/data
+      - ./postgres/postgresql.conf:/etc/postgresql/postgresql.conf:ro
+      - ./postgres/pg_hba.conf:/etc/postgresql/pg_hba.conf:ro
+      - ./postgres/pg-node-entrypoint.sh:/usr/local/bin/pg-node-entrypoint.sh:ro
+      - ./postgres/init:/docker-entrypoint-initdb.d:ro
+    depends_on:
+      pg1: {condition: service_healthy}
+  pg3:
+    <<: *pg-node
+    hostname: pg3
+    environment:
+      <<: *pg-env
+      NODE_NAME: pg3
+    ports: ["15434:5432"]
+    volumes:
+      - pg3-data:/var/lib/postgresql/data
+      - ./postgres/postgresql.conf:/etc/postgresql/postgresql.conf:ro
+      - ./postgres/pg_hba.conf:/etc/postgresql/pg_hba.conf:ro
+      - ./postgres/pg-node-entrypoint.sh:/usr/local/bin/pg-node-entrypoint.sh:ro
+      - ./postgres/init:/docker-entrypoint-initdb.d:ro
+    depends_on:
+      pg1: {condition: service_healthy}
+
+  pg-setup:
+    image: ${POSTGRES_IMAGE:-postgres:17}
+    profiles: [source]
+    entrypoint: ["/bin/bash", "/setup.sh"]
+    environment:
+      PGPASSWORD: ${POSTGRES_PASSWORD}
+    volumes:
+      - ./postgres/setup.sh:/setup.sh:ro
+    depends_on:
+      pg2: {condition: service_healthy}
+      pg3: {condition: service_healthy}
+    restart: "no"
+
+  # =====================================================================  stream
+  kafka1:
+    <<: *kafka-node
+    hostname: kafka1
+    environment:
+      <<: *kafka-env
+      KAFKA_NODE_ID: 1
+      KAFKA_LISTENERS: INTERNAL://:29092,CONTROLLER://:9093,EXTERNAL://:9092
+      KAFKA_ADVERTISED_LISTENERS: INTERNAL://kafka1:29092,EXTERNAL://localhost:9092
+    ports: ["9092:9092"]
+    volumes: [kafka1-data:/var/lib/kafka/data]
+  kafka2:
+    <<: *kafka-node
+    hostname: kafka2
+    environment:
+      <<: *kafka-env
+      KAFKA_NODE_ID: 2
+      KAFKA_LISTENERS: INTERNAL://:29092,CONTROLLER://:9093,EXTERNAL://:9094
+      KAFKA_ADVERTISED_LISTENERS: INTERNAL://kafka2:29092,EXTERNAL://localhost:9094
+    ports: ["9094:9094"]
+    volumes: [kafka2-data:/var/lib/kafka/data]
+  kafka3:
+    <<: *kafka-node
+    hostname: kafka3
+    environment:
+      <<: *kafka-env
+      KAFKA_NODE_ID: 3
+      KAFKA_LISTENERS: INTERNAL://:29092,CONTROLLER://:9093,EXTERNAL://:9096
+      KAFKA_ADVERTISED_LISTENERS: INTERNAL://kafka3:29092,EXTERNAL://localhost:9096
+    ports: ["9096:9096"]
+    volumes: [kafka3-data:/var/lib/kafka/data]
+
+  kafka-init:
+    image: ${KAFKA_IMAGE:-apache/kafka:4.1.0}
+    profiles: [stream]
+    entrypoint: ["/bin/sh", "/topics.sh"]
+    environment:
+      BOOTSTRAP: kafka1:29092,kafka2:29092,kafka3:29092
+    volumes:
+      - ./kafka/topics.sh:/topics.sh:ro
+    depends_on:
+      kafka1: {condition: service_healthy}
+      kafka2: {condition: service_healthy}
+      kafka3: {condition: service_healthy}
+    restart: "no"
+
+  connect1:
+    <<: *connect-node
+    hostname: connect1
+    environment:
+      <<: *connect-env
+      ADVERTISED_HOST_NAME: connect1
+    ports: ["8083:8083"]
+  connect2:
+    <<: *connect-node
+    hostname: connect2
+    environment:
+      <<: *connect-env
+      ADVERTISED_HOST_NAME: connect2
+    ports: ["8084:8083"]
+
+  # =====================================================================  query
+  trino-coordinator:
+    <<: *trino-node
+    hostname: trino-coordinator
+    ports: ["8080:8080"]
+    volumes:
+      - ./trino/coordinator:/etc/trino:ro
+  trino-worker1:
+    <<: *trino-node
+    hostname: trino-worker1
+    volumes:
+      - ./trino/worker:/etc/trino:ro
+    depends_on:
+      trino-coordinator: {condition: service_healthy}
+  trino-worker2:
+    <<: *trino-node
+    hostname: trino-worker2
+    volumes:
+      - ./trino/worker:/etc/trino:ro
+    depends_on:
+      trino-coordinator: {condition: service_healthy}
+
+  trino-init:
+    image: ${TRINO_IMAGE:-trinodb/trino:476}
+    profiles: [query]
+    entrypoint: ["trino", "--server", "http://trino-coordinator:8080", "--user", "admin",
+                 "--execute", "CREATE SCHEMA IF NOT EXISTS lakehouse.bronze; CREATE SCHEMA IF NOT EXISTS lakehouse.silver; CREATE SCHEMA IF NOT EXISTS lakehouse.gold"]
+    depends_on:
+      trino-worker1: {condition: service_healthy}
+      trino-worker2: {condition: service_healthy}
+    restart: "no"
+
+  # =====================================================================  orch
+  airflow-init:
+    <<: *airflow
+    # one-slot pool shared by every task that writes Iceberg tables (dbt builds + maintenance), see lakehouse_common.py
+    command: ["bash", "-c", "airflow pools set lakehouse_writes 1 'one Iceberg writer at a time (dbt builds, maintenance)'"]
+    environment:
+      <<: *airflow-env
+      _AIRFLOW_DB_MIGRATE: "true"
+      _AIRFLOW_WWW_USER_CREATE: "true"
+      _AIRFLOW_WWW_USER_USERNAME: admin
+      _AIRFLOW_WWW_USER_PASSWORD: ${AIRFLOW_ADMIN_PASSWORD:?set AIRFLOW_ADMIN_PASSWORD in .env}
+    restart: "no"
+  airflow-apiserver:
+    <<: *airflow
+    command: ["api-server"]
+    ports: ["8090:8080"]
+    depends_on:
+      airflow-init: {condition: service_completed_successfully}
+    healthcheck:
+      test: ["CMD", "curl", "--fail", "http://localhost:8080/api/v2/monitor/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 30s
+    mem_limit: 512m
+  airflow-scheduler:
+    <<: *airflow
+    command: ["scheduler"]
+    depends_on:
+      airflow-init: {condition: service_completed_successfully}
+    healthcheck:
+      test: ["CMD-SHELL", "airflow jobs check --job-type SchedulerJob --hostname \"$${HOSTNAME}\""]
+      interval: 30s
+      timeout: 45s   # the Airflow CLI alone takes 10-20 s to start on a loaded laptop
+      retries: 5
+      start_period: 30s
+    mem_limit: 1g
+  airflow-dag-processor:
+    <<: *airflow
+    command: ["dag-processor"]
+    depends_on:
+      airflow-init: {condition: service_completed_successfully}
+    mem_limit: 384m
+  airflow-triggerer:
+    <<: *airflow
+    command: ["triggerer"]
+    depends_on:
+      airflow-init: {condition: service_completed_successfully}
+    mem_limit: 256m
+
+volumes:
+  minio1-data1: {}
+  minio1-data2: {}
+  minio2-data1: {}
+  minio2-data2: {}
+  minio3-data1: {}
+  minio3-data2: {}
+  meta-db-data: {}
+  pg1-data: {}
+  pg2-data: {}
+  pg3-data: {}
+  kafka1-data: {}
+  kafka2-data: {}
+  kafka3-data: {}
+  airflow-logs: {}
+
+networks:
+  default:
+    name: lakehouse

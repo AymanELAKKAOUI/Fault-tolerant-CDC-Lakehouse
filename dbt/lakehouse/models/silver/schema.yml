@@ -1,0 +1,72 @@
+version: 2
+
+models:
+  - name: silver_customers
+    description: "Current state of each customer (latest change event wins)."
+    columns:
+      - name: customer_id
+        data_tests: [unique, not_null]
+  - name: silver_products
+    columns:
+      - name: product_id
+        data_tests: [unique, not_null]
+  - name: silver_orders
+    description: "Current state of each order; deleted orders keep a row with is_deleted = true."
+    columns:
+      - name: order_id
+        data_tests: [unique, not_null]
+      - name: status
+        data_tests:
+          - accepted_values:
+              arguments:
+                values: ['created', 'approved', 'invoiced', 'processing', 'shipped', 'delivered', 'canceled', 'unavailable']
+              config:
+                where: "not is_deleted"
+  - name: silver_order_items
+    description: "Current state of each order line (key: order_id, item_no)."
+    columns:
+      - name: order_id
+        data_tests: [not_null]
+      - name: item_no
+        data_tests: [not_null]
+  - name: silver_page_views
+    columns:
+      - name: view_id
+        data_tests: [unique, not_null]
+
+unit_tests:
+  - name: silver_orders_keeps_the_latest_version_of_each_order
+    description: >
+      An insert then an update leaves the updated row; a delete leaves is_deleted = true;
+      the same event delivered twice gives one row; an older event arriving late does not win.
+    model: silver_orders
+    overrides:
+      macros:
+        is_incremental: false
+    given:
+      - input: source('bronze', 'orders')
+        format: sql
+        rows: |
+          select order_id, customer_id, status, purchased_at,
+                 cast(null as timestamp(6) with time zone) as approved_at,
+                 cast(null as timestamp(6) with time zone) as delivered_at,
+                 cast(null as timestamp(6) with time zone) as estimated_delivery_at,
+                 bigint '0' as total_cents, 0 as item_count, cast(null as varchar) as run_id,
+                 cast(row(op, ts) as row(op varchar, ts timestamp(6) with time zone)) as "_cdc",
+                 kafka_partition as _kafka_metadata_partition,
+                 kafka_offset as _kafka_metadata_offset,
+                 ts as _ingest_ts
+          from (values
+            ('o1', 'c1', 'created',   timestamp '2026-12-01 10:00:00 UTC', 'I', timestamp '2026-12-01 10:00:00 UTC', 0, bigint '1'),
+            ('o1', 'c1', 'approved',  timestamp '2026-12-01 10:00:00 UTC', 'U', timestamp '2026-12-01 10:05:00 UTC', 0, bigint '2'),
+            ('o1', 'c1', 'approved',  timestamp '2026-12-01 10:00:00 UTC', 'U', timestamp '2026-12-01 10:05:00 UTC', 0, bigint '2'),
+            ('o2', 'c2', 'created',   timestamp '2026-12-01 11:00:00 UTC', 'I', timestamp '2026-12-01 11:00:00 UTC', 1, bigint '1'),
+            ('o2', null, null,        null,                                'D', timestamp '2026-12-01 11:30:00 UTC', 1, bigint '3'),
+            ('o3', 'c3', 'delivered', timestamp '2026-12-01 12:00:00 UTC', 'U', timestamp '2026-12-01 12:30:00 UTC', 2, bigint '9'),
+            ('o3', 'c3', 'shipped',   timestamp '2026-12-01 12:00:00 UTC', 'U', timestamp '2026-12-01 12:10:00 UTC', 2, bigint '4')
+          ) as v(order_id, customer_id, status, purchased_at, op, ts, kafka_partition, kafka_offset)
+    expect:
+      rows:
+        - {order_id: o1, status: approved, is_deleted: false}
+        - {order_id: o2, status: null, is_deleted: true}   # every expected row lists the same columns (dbt >= 1.11 unions them)
+        - {order_id: o3, status: delivered, is_deleted: false}

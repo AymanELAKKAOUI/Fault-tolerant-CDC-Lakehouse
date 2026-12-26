@@ -1,0 +1,19 @@
+# secrets: never commit or submit
+.env
+
+# data and build output
+data/
+connect/plugins/
+connect/iceberg-src/
+ddia/logs/*.csv
+ddia/logs/*.png
+
+# Python / dbt / pytest
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+dbt/lakehouse/target/
+dbt/lakehouse/logs/
+dbt/lakehouse/dbt_packages/
+dbt/lakehouse/.user.yml

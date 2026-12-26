@@ -1,0 +1,17 @@
+version: 2
+
+sources:
+  - name: bronze
+    description: "Append-only change-event logs written by the Iceberg sink (one row per Debezium event)."
+    database: lakehouse
+    schema: bronze
+    loaded_at_field: _ingest_ts
+    freshness:
+      warn_after: {count: 5, period: minute}
+      error_after: {count: 15, period: minute}
+    tables:
+      - name: customers
+      - name: products
+      - name: orders
+      - name: order_items
+      - name: page_views

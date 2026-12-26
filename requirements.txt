@@ -1,0 +1,8 @@
+# Host-side tools (loader, generator, ddia scripts, tests): py -m pip install -r requirements.txt
+psycopg[binary]>=3.2
+requests>=2.31
+confluent-kafka>=2.4
+trino>=0.330
+matplotlib>=3.8
+pyyaml>=6.0
+pytest>=8.0

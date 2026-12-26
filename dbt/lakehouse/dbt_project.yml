@@ -1,0 +1,32 @@
+name: lakehouse
+version: "1.0.0"
+config-version: 2
+profile: lakehouse
+
+model-paths: ["models"]
+macro-paths: ["macros"]
+analysis-paths: ["analyses"]
+test-paths: ["tests"]
+target-path: "target"
+clean-targets: ["target", "dbt_packages"]
+
+on-run-start:
+  - "{{ drop_stale_tmp_tables() }}"   # leftovers of a killed run would make the next run fail
+
+vars:
+  # analyses/gold_time_travel.sql: the moment to compare today's Gold with (UTC)
+  as_of: "2026-12-01 00:00:00"
+
+models:
+  lakehouse:
+    silver:
+      +schema: silver
+      +materialized: incremental
+      +incremental_strategy: merge
+    gold:
+      +schema: gold
+      +materialized: table
+      +on_table_exists: replace     # CREATE OR REPLACE keeps the table's snapshot history (time travel)
+    analytics:
+      +schema: gold
+      +materialized: view

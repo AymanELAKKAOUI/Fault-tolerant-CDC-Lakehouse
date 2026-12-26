@@ -1,0 +1,15 @@
+# dbt reaches Trino on the Docker network from Airflow (TRINO_HOST=trino-coordinator),
+# or on localhost:8080 when you run dbt from Windows.
+lakehouse:
+  target: dev
+  outputs:
+    dev:
+      type: trino
+      method: none
+      user: dbt
+      host: "{{ env_var('TRINO_HOST', 'localhost') }}"
+      port: "{{ env_var('TRINO_PORT', '8080') | int }}"
+      http_scheme: http
+      database: lakehouse
+      schema: silver
+      threads: 2   # 4 overloaded the 3-node Trino cluster on a laptop (inter-node timeouts)
